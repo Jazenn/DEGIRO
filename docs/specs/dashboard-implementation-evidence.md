@@ -162,6 +162,26 @@ typecheck and both builds. Independent review findings were fixed and rechecked.
 Feature tickets #47, #48, #55, #58 and #59 were closed against their own acceptance
 criteria; private release and cutover remain separate from those closures.
 
+## Spec #40 local pre-cutover verification — 7 December 2026
+
+Additional local/pre-cutover checks for Spec #40 tickets #50, #56, #57 and #60 passed against synthetic inputs before any live production cutover:
+
+- **#50 (Portfolio history & return sequences)**: Unsupported full-withdrawal/refunding zero-capital boundaries retain separate `supported_sequences` without linking across zero capital, `validHistory` enforces period/sequence/timestamp contracts, the Performance UI distinguishes `Current intraday EUR cutoff` from `Finalized percentage cutoff`, and controlled-clock workflow regressions cover expiry/boundary handling.
+- **#56 (Accepted Crypto Plans)**: `hosted/public/crypto-plan.js` uses exact `BigInt` decimal-string comparison (`parseScaledDecimal`/`formatScaledDifference`) to flag differences from suggested levels without altering accepted plans; expanded regressions cover independent BTC/ETH empty defaults, level drift, new purchases, conflict/reload recovery, decimal proportions summing to 100%, and PGlite SQL constraint rejection (`hosted/sql-regression.mjs`).
+- **#57 (Reached Crypto Stages)**: Stage review displays explicit sale fees and spread allowance plus `proceeds_destination` ETF contribution guidance, enforces the exact five-minute quote-freshness boundary and multi-lot FIFO consumption (`hosted/crypto-stage-review.test.ts`), and executes the stage-review MVCC query in PGlite under least-privilege `SELECT`-only Worker privileges (`hosted/sql-regression.mjs`).
+- **#60 (Pre-cutover security audit & route hardening)**: Route/origin/asset security audit hardened `hosted/application.ts` and `hosted/import-store.ts`: `sameOrigin` (`403 origin_rejected`) is enforced before `IMPORTS_ENABLED` checks on `/api/imports` and `/api/imports/:id/retry` mutations, and `isReservedPath` safely decodes/normalizes paths so case-variant, multi-slash, percent-encoded, or dot-segment `/api` and `/auth` paths return `404` (`Cache-Control: private, no-store`) instead of falling through to `ASSETS.fetch`. Expanded regressions in `hosted/application.test.ts` and `hosted/worker.test.ts` cover every protected `/api/*` read/write route, `/auth/logout`, and static assets across unauthenticated, expired, revoked, non-owner, tampered, and cross-origin/missing-origin requests, plus a scan of all 14 `hosted/public/` asset files confirming zero privileged connection strings, credentials, tokens, or server-only env variable names. The legacy dashboard under `src/` remains intact.
+
+Combined pre-cutover verification passed cleanly in this checkout:
+
+- `python -m pytest`: 226 passed, 2 skipped (228 collected; the 2 existing environment-dependent skips in `test_backend_ingestion.py` and `test_end_to_end_audit.py`).
+- Legacy frontend `vitest run` (`src/`): 19 files, 156 passed.
+- Hosted `vitest run --config hosted/vitest.config.ts`: 28 files, 137 passed.
+- Hosted SQL regressions (`node --test hosted/sql-regression.mjs hosted/crypto-execution-sql.test.mjs hosted/crypto-replacement-sql.test.mjs` + `vitest run --config hosted/vitest-sql.config.ts`): 9 node SQL tests + 3 vitest SQL tests passed (12 total).
+- Legacy frontend build (`tsc && vite build`): passed.
+- Hosted typecheck and Worker dry-run build (`tsc -p hosted/tsconfig.json` + `wrangler@4.152.0 deploy --dry-run`): passed (14 asset files, 471.30 KiB).
+
+**#60 and #40 remain open** pending owner-authorized live production gates: private matched-cutoff source reconciliation, live database export/restore and rollback rehearsal on production data, measured cold/warm authenticated load, provider request, coherent refresh and mobile-network latency, actual free-tier account usage/coverage verification, and owner-authorized cutover/retirement of legacy paths.
+
 ## Outstanding release gates
 
 Ticket #58 now connects the sale reporting UI to owner-only durable operations,

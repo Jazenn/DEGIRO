@@ -1,10 +1,13 @@
-import { expect, test } from 'vitest';
-import { readFile } from 'node:fs/promises';
+import { expect, test, vi } from 'vitest';
+import { readFile, readdir } from 'node:fs/promises';
 import { NeonSnapshotStore } from './snapshot-store';
 import { createApplication } from './application';
 import { historyRequest } from './history-store';
+import { tokenHash } from './auth-store';
+import { handleImports, ImportStore } from './import-store';
+import { TargetsStore } from './targets';
 
-import { env, application as app, login, databaseTransport } from './auth-test-support';
+import { env, application as app, login, databaseTransport, type DatabaseState } from './auth-test-support';
 async function token() { return (await login()).session!; }
 
 test('generation-pinned history and detail routes authorize before reading and reject malformed selections', async () => {
@@ -115,4 +118,234 @@ test('finalized history retains its own financial settings version after target-
   const request = new Request(env.APP_ORIGIN + '/api/snapshot', { headers: { Cookie: await token() } });
   const response = await app(() => store.readAccepted())(request, env);
   expect(await response.json()).toEqual({ state: 'ready', snapshot: row });
+});
+
+test('every protected API route and static asset rejects unauthenticated, expired, revoked, non-owner, and tampered sessions before reading data or assets', async () => {
+  const db: DatabaseState = { sessions: new Map() };
+  const initialLogin = await login({}, db);
+  const validSession = initialLogin.session!;
+  const publicFiles = (await readdir(new URL('./public', import.meta.url))).sort();
+  expect(publicFiles.length).toBeGreaterThan(0);
+
+  let touched = 0;
+  const touch = () => { touched++; };
+  const importStore = new ImportStore(async () => { touch(); return []; });
+  const targetsStore = new TargetsStore(async () => { touch(); return []; });
+  const application = createApplication({
+    authQuery: databaseTransport(db),
+    readAccepted: async () => { touch(); return null; },
+    readHistory: async () => { touch(); return {}; },
+    targets: () => targetsStore,
+    handleImports: (request, environment) => { touch(); return handleImports(request, environment, importStore); },
+    refresh: async () => { touch(); return { state: 'cached' }; },
+    contribution: async () => { touch(); return { state: 'complete' }; },
+    cryptoLevels: async () => { touch(); return { state: 'ready' }; },
+    cryptoPlans: async () => { touch(); return { state: 'ready' }; },
+    cryptoStageReview: async () => { touch(); return { state: 'ready', stages: [] }; },
+    cryptoExecutions: async () => { touch(); return { state: 'ready' }; },
+  });
+  const environment = {
+    ...env,
+    IMPORTS_ENABLED: 'true',
+    ASSETS: { fetch: async () => { touch(); return new Response('private asset'); } },
+  };
+
+  db.sessions.set(await tokenHash('non-owner-email-token'), { sub: 'owner-google-sub', email: 'intruder@example.test', expires: Date.now() + 86400000 });
+  db.sessions.set(await tokenHash('wrong-sub-token'), { sub: 'intruder-google-sub', email: env.OWNER_EMAIL.toLowerCase(), expires: Date.now() + 86400000 });
+
+  const logoutResponse = await application(new Request(env.APP_ORIGIN + '/auth/logout', {
+    method: 'POST',
+    headers: { Cookie: validSession, Origin: env.APP_ORIGIN },
+  }), environment);
+  expect(logoutResponse.status).toBe(303);
+
+  const routes: [string, string][] = [
+    ['GET', '/api/snapshot'],
+    ['GET', '/api/history?generation_id=g1&period=ALL'],
+    ['GET', '/api/targets'],
+    ['PUT', '/api/targets'],
+    ['GET', '/api/imports'],
+    ['POST', '/api/imports'],
+    ['POST', '/api/imports/job-1/retry'],
+    ['POST', '/api/refresh'],
+    ['POST', '/api/contribution'],
+    ['GET', '/api/contributions/preview'],
+    ['POST', '/api/contributions/preview'],
+    ['GET', '/api/exposure'],
+    ['POST', '/api/crypto/levels'],
+    ['GET', '/api/crypto/plans?coin=BTC-EUR'],
+    ['POST', '/api/crypto/plans'],
+    ['POST', '/api/crypto/plans/preview'],
+    ['POST', '/api/crypto/stages/preview'],
+    ['GET', '/api/crypto/executions?coin=BTC-EUR'],
+    ['POST', '/api/crypto/executions'],
+    ['POST', '/auth/logout'],
+    ...publicFiles.map((file): [string, string] => ['GET', '/' + file]),
+  ];
+
+  const badCookies: [string, Record<string, string>][] = [
+    ['unauthenticated', {}],
+    ['empty-session', { Cookie: '__Host-degiro-session=' }],
+    ['unknown-token', { Cookie: '__Host-degiro-session=unknown-token' }],
+    ['missing-host-prefix', { Cookie: validSession.replace('__Host-', '') }],
+    ['duplicate-cookies', { Cookie: `${validSession}; ${validSession}` }],
+    ['non-owner-email', { Cookie: '__Host-degiro-session=non-owner-email-token' }],
+    ['wrong-google-sub', { Cookie: '__Host-degiro-session=wrong-sub-token' }],
+    ['revoked-session', { Cookie: validSession }],
+  ];
+
+  for (const [label, cookieHeader] of badCookies) {
+    for (const [method, path] of routes) {
+      const headers: Record<string, string> = { ...cookieHeader, ...(method === 'GET' ? {} : { Origin: env.APP_ORIGIN }) };
+      const response = await application(new Request(env.APP_ORIGIN + path, { method, headers }), environment);
+      expect(response.status, `${label} ${method} ${path}`).toBe(401);
+      expect(response.headers.get('cache-control'), `${label} ${method} ${path}`).toBe('private, no-store');
+      expect(await response.json(), `${label} ${method} ${path}`).toEqual({ error: 'authentication_required' });
+    }
+  }
+
+  const freshSession = (await login({}, db)).session!;
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(Date.now() + 30 * 24 * 60 * 60 * 1000 + 1000);
+    for (const [method, path] of routes) {
+      const headers: Record<string, string> = { Cookie: freshSession, ...(method === 'GET' ? {} : { Origin: env.APP_ORIGIN }) };
+      const response = await application(new Request(env.APP_ORIGIN + path, { method, headers }), environment);
+      expect(response.status, `expired ${method} ${path}`).toBe(401);
+      expect(response.headers.get('cache-control'), `expired ${method} ${path}`).toBe('private, no-store');
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(touched).toBe(0);
+});
+
+test('every state-changing API mutation endpoint rejects cross-origin and missing-origin requests with 403', async () => {
+  const db: DatabaseState = { sessions: new Map() };
+  const session = (await login({}, db)).session!;
+  let touched = 0;
+  const touch = () => { touched++; };
+  const importStore = new ImportStore(async () => { touch(); return []; });
+  const targetsStore = new TargetsStore(async () => { touch(); return []; });
+  const application = createApplication({
+    authQuery: databaseTransport(db),
+    readAccepted: async () => { touch(); return null; },
+    targets: () => targetsStore,
+    handleImports: (request, environment) => handleImports(request, environment, importStore),
+    refresh: async () => { touch(); return { state: 'cached' }; },
+    contribution: async () => { touch(); return { state: 'complete' }; },
+    cryptoLevels: async () => { touch(); return { state: 'ready' }; },
+    cryptoPlans: async () => { touch(); return { state: 'ready' }; },
+    cryptoStageReview: async () => { touch(); return { state: 'ready', stages: [] }; },
+    cryptoExecutions: async () => { touch(); return { state: 'ready' }; },
+  });
+
+  const mutations: [string, string][] = [
+    ['POST', '/auth/logout'],
+    ['PUT', '/api/targets'],
+    ['POST', '/api/imports'],
+    ['POST', '/api/imports/job-1/retry'],
+    ['POST', '/api/refresh'],
+    ['POST', '/api/contribution'],
+    ['POST', '/api/crypto/levels'],
+    ['POST', '/api/crypto/plans'],
+    ['POST', '/api/crypto/plans/preview'],
+    ['POST', '/api/crypto/stages/preview'],
+    ['POST', '/api/crypto/executions'],
+    ['POST', '/api/snapshot'],
+    ['POST', '/api/unknown'],
+  ];
+
+  for (const importsEnabled of ['true', 'false']) {
+    const environment = {
+      ...env,
+      IMPORTS_ENABLED: importsEnabled,
+      ASSETS: { fetch: async () => { touch(); return new Response('private asset'); } },
+    };
+    for (const [label, extraHeaders] of [
+      ['cross-origin', { Origin: 'https://evil.example' }],
+      ['missing-origin', {}],
+    ] as const) {
+      for (const [method, path] of mutations) {
+        const response = await application(new Request(env.APP_ORIGIN + path, {
+          method,
+          headers: { Cookie: session, 'Content-Type': 'application/json', ...extraHeaders },
+          body: '{}',
+        }), environment);
+        expect(response.status, `${label} imports=${importsEnabled} ${method} ${path}`).toBe(403);
+        expect(response.headers.get('cache-control')).toBe('private, no-store');
+        expect(await response.json()).toEqual({ error: 'origin_rejected' });
+      }
+    }
+  }
+  expect(touched).toBe(0);
+});
+
+test('alternate, case-variant, encoded, and unknown API or auth routes never fall through to static assets', async () => {
+  const db: DatabaseState = { sessions: new Map() };
+  const session = (await login({}, db)).session!;
+  let assetFetches = 0;
+  const application = createApplication({
+    authQuery: databaseTransport(db),
+    readAccepted: async () => ({ generation_id: 'g1', published_at: '2026-10-22T00:00:00Z', data_classification: 'synthetic', read_model: {} }),
+  });
+  const environment = {
+    ...env,
+    ASSETS: {
+      fetch: async () => {
+        assetFetches++;
+        return new Response('SHOULD NEVER BE SERVED ON API OR AUTH PATH', { status: 200 });
+      },
+    },
+  };
+
+  const paths = [
+    '/api/contributions/preview',
+    '/api/exposure',
+    '/api/unknown',
+    '/api/snapshot/',
+    '/api/targets/',
+    '/api/history/',
+    '/api/imports/',
+    '/api/imports/job-1/retry/',
+    '/api',
+    '/API/snapshot',
+    '/Api/targets',
+    '//api/snapshot',
+    '///api/history',
+    '/%61pi/snapshot',
+    '/api/%252e%252e/index.html',
+    '/API/..%2findex.html',
+    '/api/..%2findex.html',
+    '/assets/%2e%2e/api/unknown',
+    '/assets/..%2fapi/snapshot',
+    '/%ZZ',
+    '/auth/unknown',
+    '/auth',
+    '/AUTH/login',
+    '//auth/login',
+    '/%61uth/login',
+  ];
+
+  for (const path of paths) {
+    for (const method of ['GET', 'HEAD']) {
+      const unauth = await application(new Request(env.APP_ORIGIN + path, { method }), environment);
+      expect(unauth.status, `unauth ${method} ${path}`).toBe(401);
+      expect(unauth.headers.get('cache-control')).toBe('private, no-store');
+
+      const auth = await application(new Request(env.APP_ORIGIN + path, { method, headers: { Cookie: session } }), environment);
+      expect(auth.status, `auth ${method} ${path}`).toBe(404);
+      expect(auth.headers.get('cache-control')).toBe('private, no-store');
+      if (method === 'HEAD') expect(await auth.text()).toBe('');
+      else expect(await auth.json()).toEqual({ error: 'not_found' });
+    }
+  }
+  expect(assetFetches).toBe(0);
+
+  for (const staticPath of ['/', '/index.html', '/app.js', '/style.css']) {
+    const response = await application(new Request(env.APP_ORIGIN + staticPath, { headers: { Cookie: session } }), environment);
+    expect(response.status, `static ${staticPath}`).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
+  }
+  expect(assetFetches).toBe(4);
 });

@@ -30,10 +30,10 @@ export class ImportStore {
 
 interface ImportEnvironment { DATABASE_URL: string; APP_ORIGIN: string; IMPORTS_ENABLED?: string }
 export async function handleImports(request: Request, env: ImportEnvironment, store?: ImportStore): Promise<Response> {
-  if (env.IMPORTS_ENABLED !== 'true') return Response.json({ error: 'imports_not_configured' }, { status: 503 });
   const path = new URL(request.url).pathname;
   if (!['GET', 'HEAD'].includes(request.method) && request.headers.get('Origin') !== env.APP_ORIGIN)
     return Response.json({ error: 'origin_rejected' }, { status: 403 });
+  if (env.IMPORTS_ENABLED !== 'true') return Response.json({ error: 'imports_not_configured' }, { status: 503 });
   const sql = store ? null : neon(env.DATABASE_URL);
   const repository = store || new ImportStore(async (query, params) => await sql!.query(query, params));
   try {

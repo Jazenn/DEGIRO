@@ -61,6 +61,19 @@ function configured(env: Environment) {
     && /^[^\s@]+@[^\s@]+$/.test(env.OWNER_EMAIL || '')
     && !!env.DATABASE_URL && /^https:\/\/[^/]+$/.test(env.APP_ORIGIN || '');
 }
+function sameOrigin(request: Request, env: Environment) {
+  return request.headers.get('Origin') === env.APP_ORIGIN;
+}
+function isReservedPath(pathname: string) {
+  let decoded: string;
+  try { decoded = decodeURIComponent(pathname); }
+  catch { return true; }
+  const collapsed = decoded.replace(/\\+/g, '/').replace(/\/+/g, '/').toLowerCase();
+  const resolved = new URL(collapsed, 'https://normalized.invalid').pathname.toLowerCase();
+  return [collapsed, resolved].some(candidate =>
+    candidate === '/api' || candidate.startsWith('/api/')
+    || candidate === '/auth' || candidate.startsWith('/auth/'));
+}
 export function createApplication(dependencies: Dependencies) {
   const handle = async (request: Request, env: Environment): Promise<Response> => {
     if (!configured(env)) return json({ state: 'error', error: 'service_unconfigured' }, 503);
@@ -108,14 +121,14 @@ export function createApplication(dependencies: Dependencies) {
       }
     }
     if (path === '/auth/logout' && request.method === 'POST') {
-      if (request.headers.get('Origin') !== env.APP_ORIGIN) return json({ error: 'origin_rejected' }, 403);
+      if (!sameOrigin(request, env)) return json({ error: 'origin_rejected' }, 403);
       try { await store.revokeSession(token!); }
       catch { return json({ state: 'error', error: 'authentication_unavailable' }, 503); }
       return privateResponse(null, 303, { Location: '/login', 'Set-Cookie': cookie(sessionCookie, '', 0) });
     }
     if (path === '/api/crypto/executions') {
       if (!['GET','POST'].includes(request.method)) return json({ error: 'method_not_allowed' }, 405);
-      if (request.method === 'POST' && request.headers.get('Origin') !== env.APP_ORIGIN) return json({ error: 'origin_rejected' }, 403);
+      if (request.method === 'POST' && !sameOrigin(request, env)) return json({ error: 'origin_rejected' }, 403);
       try {
         if (!dependencies.cryptoExecutions) throw Error('unavailable');
         let value: unknown = url.searchParams.get('coin');
@@ -132,7 +145,7 @@ export function createApplication(dependencies: Dependencies) {
     }
     if (path === '/api/crypto/stages/preview') {
       if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
-      if (request.headers.get('Origin') !== env.APP_ORIGIN) return json({ error: 'origin_rejected' }, 403);
+      if (!sameOrigin(request, env)) return json({ error: 'origin_rejected' }, 403);
       try {
         if (!dependencies.cryptoStageReview) throw Error('unavailable');
         let value: unknown;
@@ -147,7 +160,7 @@ export function createApplication(dependencies: Dependencies) {
     }
     if (path === '/api/crypto/levels') {
       if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
-      if (request.headers.get('Origin') !== env.APP_ORIGIN) return json({ error: 'origin_rejected' }, 403);
+      if (!sameOrigin(request, env)) return json({ error: 'origin_rejected' }, 403);
       try {
         if (!dependencies.cryptoLevels) throw Error('unavailable');
         let value: unknown;
@@ -163,7 +176,7 @@ export function createApplication(dependencies: Dependencies) {
     if (path === '/api/crypto/plans' || path === '/api/crypto/plans/preview') {
       if (path.endsWith('/preview') && request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
       if (!['GET','POST'].includes(request.method)) return json({ error: 'method_not_allowed' }, 405);
-      if (request.method === 'POST' && request.headers.get('Origin') !== env.APP_ORIGIN) return json({ error: 'origin_rejected' }, 403);
+      if (request.method === 'POST' && !sameOrigin(request, env)) return json({ error: 'origin_rejected' }, 403);
       try {
         if (!dependencies.cryptoPlans) throw Error('unavailable');
         let value: unknown = new URL(request.url).searchParams.get('coin');
@@ -180,7 +193,7 @@ export function createApplication(dependencies: Dependencies) {
     }
     if (path === '/api/contribution') {
       if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
-      if (request.headers.get('Origin') !== env.APP_ORIGIN) return json({ error: 'origin_rejected' }, 403);
+      if (!sameOrigin(request, env)) return json({ error: 'origin_rejected' }, 403);
       try {
         if (!dependencies.contribution) throw Error('unavailable');
         let value: unknown;
@@ -195,7 +208,7 @@ export function createApplication(dependencies: Dependencies) {
     }
     if (path === '/api/refresh') {
       if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
-      if (request.headers.get('Origin') !== env.APP_ORIGIN) return json({ error: 'origin_rejected' }, 403);
+      if (!sameOrigin(request, env)) return json({ error: 'origin_rejected' }, 403);
       try {
         if (!dependencies.refresh) throw Error('unavailable');
         return json(await dependencies.refresh(env));
@@ -203,7 +216,7 @@ export function createApplication(dependencies: Dependencies) {
     }
     if (path === '/api/targets') {
       if (!['GET', 'PUT'].includes(request.method)) return json({ error: 'method_not_allowed' }, 405);
-      if (request.method === 'PUT' && request.headers.get('Origin') !== env.APP_ORIGIN) return json({ error: 'origin_rejected' }, 403);
+      if (request.method === 'PUT' && !sameOrigin(request, env)) return json({ error: 'origin_rejected' }, 403);
       try {
         const targets = dependencies.targets?.(env);
         if (!targets) throw Error('unavailable');
@@ -220,23 +233,23 @@ export function createApplication(dependencies: Dependencies) {
       }
     }
     if (path === '/api/imports' || /^\/api\/imports\/[^/]+\/retry$/.test(path)) {
+      if (!['GET', 'HEAD'].includes(request.method) && !sameOrigin(request, env)) return json({ error: 'origin_rejected' }, 403);
       if (!dependencies.handleImports) return json({ error: 'imports_unavailable' }, 503);
       const response = await dependencies.handleImports(request, env);
       return privateResponse(response.body, response.status, response.headers);
     }
     // Authorization precedes method/path dispatch, including matching assets and unknown routes.
     if (!['GET', 'HEAD'].includes(request.method)) {
-      if (request.headers.get('Origin') !== env.APP_ORIGIN) return json({ error: 'origin_rejected' }, 403);
+      if (!sameOrigin(request, env)) return json({ error: 'origin_rejected' }, 403);
       return json({ error: 'method_not_allowed' }, 405);
     }
-    if (url.pathname.startsWith('/auth/')) return json({ error: 'not_found' }, 404);
     if (url.pathname === '/api/snapshot') {
       try {
         const snapshot = await dependencies.readAccepted(env);
         return json(snapshot ? { state: 'ready', snapshot } : { state: 'empty' });
       } catch { return json({ state: 'error', error: 'snapshot_unavailable' }, 503); }
     }
-    if (url.pathname.startsWith('/api/')) return json({ error: 'not_found' }, 404);
+    if (isReservedPath(url.pathname)) return json({ error: 'not_found' }, 404);
     try {
       const asset = await env.ASSETS.fetch(request);
       const response = privateResponse(request.method === 'HEAD' ? null : asset.body, asset.status, asset.headers);
