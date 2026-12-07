@@ -75,15 +75,20 @@ test('consumer interval includes the actual Python40-digit repeating-ratio dispo
 });
 
 test('quote freshness enforces exact five-minute boundary and rejects unknown or future observation times', () => {
-  const fresh = context();
-  fresh.snapshot.read_model.observed_prices['BTC-EUR'].observed_at = '2026-10-23T11:55:01Z';
-  const eligible = reviewReachedStages(fresh.snapshot, fresh.state, fresh.fees, now);
-  expect(eligible.state).toBe('ready');
-  expect(eligible.quote_eligible_until).toBe('2026-10-23T12:00:01.000Z');
-  expect(eligible.stages).toHaveLength(1);
+  for (const [label, observedAt, eligibleUntil] of [
+    ['4m59s', '2026-10-23T11:55:01Z', '2026-10-23T12:00:01.000Z'],
+    ['5m00s', '2026-10-23T11:55:00Z', '2026-10-23T12:00:00.000Z'],
+  ] as const) {
+    const fresh = context();
+    fresh.snapshot.read_model.observed_prices['BTC-EUR'].observed_at = observedAt;
+    const eligible = reviewReachedStages(fresh.snapshot, fresh.state, fresh.fees, now);
+    expect(eligible.state, label).toBe('ready');
+    expect(eligible.quote_eligible_until, label).toBe(eligibleUntil);
+    expect(eligible.stages, label).toHaveLength(1);
+  }
 
   for (const [label, observedAt] of [
-    ['5m00s', '2026-10-23T11:55:00Z'],
+    ['5m00.001s', '2026-10-23T11:54:59.999Z'],
     ['5m01s', '2026-10-23T11:54:59Z'],
     ['missing', undefined],
     ['null', null],

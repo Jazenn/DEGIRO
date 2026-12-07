@@ -325,3 +325,112 @@ test('stale-edit 409 conflict shows conflict guidance and reload restores the sh
     document.removeEventListener('crypto-plan-accepted', acceptedEvent);
   }
 });
+
+test('crypto-levels-invalidated clears stale suggestion diffs and active draft previews while preserving accepted plans', async () => {
+  document.body.innerHTML = '<div id="snapshot"></div><div id="crypto-levels"></div><div id="plans"></div>';
+  const current = dualCoinSnapshot();
+  Object.assign(document.querySelector('#snapshot')!, { acceptedSnapshot: current });
+  const root = document.querySelector('#plans')!;
+  const levelsRoot = document.querySelector('#crypto-levels')!;
+  const btcPlan = prepareCryptoPlan(current, terms, {
+    coin: 'BTC-EUR', operation_id: 'operation-123', expected_version: '0', generation_id: 'g1',
+    market_version: 'market1', terms_revision: 'sale1',
+    templates: { purchase: ['35', '20', '10'], sale: ['75', '90', '95'] },
+    core_quantity: '0.2', proportions: ['50', '30', '20'], levels_eur: ['100.1', '200', '300'],
+  }, now, {});
+  const ethPlan = prepareCryptoPlan(current, ethTerms, {
+    coin: 'ETH-EUR', operation_id: 'operation-eth-1', expected_version: '0', generation_id: 'g1',
+    market_version: 'market-eth-1', terms_revision: 'sale1',
+    templates: { purchase: ['35', '20', '10'], sale: ['75', '90', '95'] },
+    core_quantity: '0.5', proportions: ['40', '35', '25'], levels_eur: ['1500', '2000', '2500'],
+  }, now, {});
+
+  const cleanup = cryptoPlanUI(root, async (url: string, init?: RequestInit) => {
+    if (url.includes('/api/crypto/executions')) {
+      return Response.json({ version: '1', plan: btcPlan });
+    }
+    if (url.endsWith('/preview')) {
+      const payload = JSON.parse(String(init?.body));
+      const coinTerms = payload.coin === 'BTC-EUR' ? terms : ethTerms;
+      return Response.json({ state: 'preview', coin: payload.coin, plan: prepareCryptoPlan(current, coinTerms, payload, now, {}) });
+    }
+    if (url.includes('BTC-EUR')) return Response.json({ version: '1', plan: btcPlan, history: [btcPlan], terms });
+    return Response.json({ version: '1', plan: ethPlan, history: [ethPlan], terms: ethTerms });
+  }, () => Date.parse(now));
+
+  try {
+    const btc = sectionFor(root, 'BTC-EUR');
+    const eth = sectionFor(root, 'ETH-EUR');
+    await vi.waitFor(() => {
+      expect(btc.textContent).toContain('Plan plan-operation-123');
+      expect(eth.textContent).toContain('Plan plan-operation-eth-1');
+    });
+
+    document.dispatchEvent(new CustomEvent('crypto-levels-preview', {
+      detail: {
+        coin: 'BTC-EUR', state: 'ready', market_version: 'market2', valid_until: '2026-10-24T00:00:00Z',
+        templates: { purchase: ['35', '20', '10'], sale: ['75', '90', '95'] },
+        sale: [{ price_eur: '100.3' }, { price_eur: '174.5' }, { price_eur: '300' }],
+      },
+    }));
+    document.dispatchEvent(new CustomEvent('crypto-levels-preview', {
+      detail: {
+        coin: 'ETH-EUR', state: 'ready', market_version: 'market-eth-2', valid_until: '2026-10-24T00:00:00Z',
+        templates: { purchase: ['35', '20', '10'], sale: ['75', '90', '95'] },
+        sale: [{ price_eur: '1500' }, { price_eur: '2000' }, { price_eur: '2500' }],
+      },
+    }));
+
+    expect(btc.textContent).toContain('Stage 1: accepted EUR 100.1; latest suggested EUR 100.3 (+EUR 0.2)');
+    expect(btc.textContent).toContain('Differences from accepted levels flagged for review');
+    expect(eth.textContent).toContain('Stage 1: accepted EUR 1500; latest suggested EUR 1500 (matches accepted)');
+
+    levelsRoot.dispatchEvent(new CustomEvent('crypto-levels-invalidated', { bubbles: true, detail: { coin: 'BTC-EUR' } }));
+
+    expect(btc.textContent).toContain('Latest suggestions unavailable. Accepted levels and quantities stay fixed.');
+    expect(btc.textContent).not.toContain('Differences from accepted levels flagged for review');
+    expect(btc.textContent).not.toContain('latest suggested EUR');
+    expect(btc.textContent).toContain('Plan plan-operation-123');
+    expect(btc.textContent).toContain('Stage 1: 0.4 units (50% of original tactical quantity), level EUR 100.1.');
+    expect(eth.textContent).toContain('Stage 1: accepted EUR 1500; latest suggested EUR 1500 (matches accepted)');
+
+    document.dispatchEvent(new CustomEvent('crypto-levels-preview', {
+      detail: {
+        coin: 'BTC-EUR', state: 'ready', market_version: 'market3', valid_until: '2026-10-24T00:00:00Z',
+        templates: { purchase: ['35', '20', '10'], sale: ['75', '90', '95'] },
+        sale: [{ price_eur: '105' }, { price_eur: '205' }, { price_eur: '305' }],
+      },
+    }));
+    Array.from(btc.querySelectorAll('button')).find(b => b.textContent === 'Review replacement')!.click();
+    await vi.waitFor(() => expect(btc.querySelector<HTMLInputElement>('[name=replacement-reason]')!.hidden).toBe(false));
+    fillCoinForm(btc, [['replacement-reason', 'Reviewed updated replacement threshold']]);
+    btc.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(btc.textContent).toContain('Review original quantities'));
+    const review = btc.querySelector<HTMLInputElement>('[name=review]')!;
+    review.checked = true;
+    review.dispatchEvent(new Event('input', { bubbles: true }));
+    const accept = Array.from(btc.querySelectorAll('button')).find(b => b.textContent === 'Accept reviewed plan')!;
+    expect(accept.disabled).toBe(false);
+
+    document.dispatchEvent(new CustomEvent('crypto-levels-invalidated', { detail: { coin: 'BTC-EUR' } }));
+    expect(accept.disabled).toBe(true);
+    expect(review.checked).toBe(false);
+    expect(btc.textContent).not.toContain('Review original quantities');
+    expect(btc.textContent).toContain('Latest suggestions unavailable. Accepted levels and quantities stay fixed.');
+    expect(btc.textContent).toContain('Plan plan-operation-123');
+
+    document.dispatchEvent(new CustomEvent('crypto-levels-preview', {
+      detail: {
+        coin: 'BTC-EUR', state: 'ready', market_version: 'market4', valid_until: '2026-10-24T00:00:00Z',
+        templates: { purchase: ['35', '20', '10'], sale: ['75', '90', '95'] },
+        sale: [{ price_eur: '105' }, { price_eur: '205' }, { price_eur: '305' }],
+      },
+    }));
+    expect(btc.textContent).toContain('Differences from accepted levels flagged for review');
+    cleanup();
+    document.dispatchEvent(new CustomEvent('crypto-levels-invalidated', { detail: { coin: 'BTC-EUR' } }));
+    expect(btc.textContent).toContain('Differences from accepted levels flagged for review');
+  } finally {
+    cleanup();
+  }
+});

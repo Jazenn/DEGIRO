@@ -46,7 +46,11 @@ const summarySql = context + `SELECT CASE
       'points',CASE WHEN period->>'state'='ready' THEN
         (SELECT coalesce(jsonb_agg(jsonb_build_object('cutoff',point->'cutoff','equity_eur',point->'equity_eur') ORDER BY ordinal),'[]'::jsonb)
          FROM jsonb_array_elements(period->'points') WITH ORDINALITY AS points(point,ordinal)) ELSE '[]'::jsonb END,
-      'estimated_return',(period->'estimated_return')-'daily')) END AS result FROM selected`;
+      'estimated_return',CASE WHEN jsonb_typeof(period->'estimated_return'->'supported_sequences')='array' THEN
+        ((period->'estimated_return')-'daily')||jsonb_build_object('supported_sequences',
+          (SELECT coalesce(jsonb_agg(CASE WHEN jsonb_typeof(seq)='object' THEN seq-'daily' ELSE seq END ORDER BY ordinal),'[]'::jsonb)
+           FROM jsonb_array_elements(period->'estimated_return'->'supported_sequences') WITH ORDINALITY AS seqs(seq,ordinal)))
+      ELSE (period->'estimated_return')-'daily' END)) END AS result FROM selected`;
 const detailsSql = context + `, page AS (
   SELECT *,coalesce((SELECT jsonb_agg(point ORDER BY ordinal) FROM jsonb_array_elements(period->'points') WITH ORDINALITY AS p(point,ordinal)
     WHERE ordinal>$3::integer AND ordinal<=$3::integer+7),'[]'::jsonb) AS points FROM selected
@@ -59,9 +63,25 @@ const detailsSql = context + `, page AS (
     jsonb_build_object('state','unavailable','generation_id',generation_id,'reason','history_page_unavailable')
   ELSE jsonb_build_object('state','ready',${envelope},'offset',$3::text,'points',points,
     'next_offset',CASE WHEN $3::integer+7<jsonb_array_length(period->'points') THEN ($3::integer+7)::text ELSE NULL END,
-    'daily',(SELECT coalesce(jsonb_agg(day ORDER BY ordinal),'[]'::jsonb)
-      FROM jsonb_array_elements(coalesce(period->'estimated_return'->'daily','[]'::jsonb)) WITH ORDINALITY AS d(day,ordinal)
+    'daily',(SELECT coalesce(jsonb_agg(day ORDER BY day->>'cutoff'),'[]'::jsonb)
+      FROM (
+        SELECT day FROM jsonb_array_elements(CASE WHEN jsonb_typeof(period->'estimated_return'->'daily')='array'
+          THEN period->'estimated_return'->'daily' ELSE '[]'::jsonb END) AS d(day)
+        UNION ALL
+        SELECT day FROM jsonb_array_elements(CASE WHEN jsonb_typeof(period->'estimated_return'->'supported_sequences')='array'
+          THEN period->'estimated_return'->'supported_sequences' ELSE '[]'::jsonb END) AS s(seq),
+          jsonb_array_elements(CASE WHEN jsonb_typeof(seq->'daily')='array'
+            THEN seq->'daily' ELSE '[]'::jsonb END) AS sd(day)
+      ) AS days
       WHERE day->>'cutoff'>=points->0->>'cutoff' AND day->>'cutoff'<=points->(jsonb_array_length(points)-1)->>'cutoff')) END AS result FROM page`;
+
+const validSequences = (value: unknown, period: Row) => Array.isArray(value)
+  && value.every((seq, index, sequences) => object(seq) && midnight(seq.start) && midnight(seq.cutoff)
+    && Date.parse(String(seq.start)) >= Date.parse(String(period.start))
+    && Date.parse(String(seq.cutoff)) <= Date.parse(String(period.end))
+    && Date.parse(String(seq.start)) < Date.parse(String(seq.cutoff))
+    && decimal(seq.percent)
+    && (index === 0 || Date.parse(String(sequences[index - 1].cutoff)) <= Date.parse(String(seq.start))));
 
 function validEnvelope(result: Row, request: HistoryRequest) {
   return result.generation_id === request.generation_id && result.period_name === request.period
@@ -86,6 +106,8 @@ function validSummary(result: Row) {
       && estimate.excluded_prefunding_intervals.length <= (Date.parse(period.end) - Date.parse(period.start)) / 86400000
       && estimate.excluded_prefunding_intervals.every(midnight)
       && estimate.excluded_prefunding_intervals.at(-1) === estimate.start)) return false;
+  if (estimate.supported_sequences !== undefined
+      && (estimate.state !== 'unavailable' || estimate.percent !== null || !validSequences(estimate.supported_sequences, period))) return false;
   if (period.state === 'unavailable') return estimate.state !== 'ready';
   return object(period.attribution) && ['retained_gain_change_eur', 'realized_gain_change_eur', 'net_income_eur', 'portfolio_costs_eur', 'net_external_flows_eur', 'net_gain_eur'].every(key => decimal(period.attribution[key]))
     && Array.isArray(period.assets) && period.assets.every((asset: unknown) => object(asset) && typeof asset.broker_asset_id === 'string' && decimal(asset.retained_gain_change_eur) && decimal(asset.realized_gain_change_eur))

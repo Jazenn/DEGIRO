@@ -187,11 +187,20 @@ export function cryptoPlanUI(root, request = fetch, clock = () => Date.now()) {
   }
   const onSnapshot = event => { snapshot = event.detail; for (const state of states.values()) { state.invalidate('Holdings generation changed. Accepted plans stay fixed; preview drafts again.'); state.comparisonText(); } };
   const onMarket = event => { const state = states.get(event.detail.coin); if (!state) return; state.market = event.detail; state.invalidate('Market context updated. Accepted plans stay fixed; review draft levels and preview again.'); state.comparisonText(); };
+  const onMarketInvalidated = event => {
+    const state = states.get(event.detail?.coin);
+    if (!state) return;
+    state.market = null;
+    if (state.payload) state.invalidate('Suggested levels invalidated. Accepted plans stay fixed; preview levels again.');
+    else if (!state.plan || state.replacing) state.invalidate();
+    state.comparisonText();
+  };
   document.addEventListener('accepted-snapshot', onSnapshot);
   document.addEventListener('crypto-levels-preview', onMarket);
+  document.addEventListener('crypto-levels-invalidated', onMarketInvalidated);
   load.addEventListener('click', () => { for (const state of states.values()) state.read(); });
   for (const result of Object.values(document.querySelector('#crypto-levels')?.suggestedPreviews ?? {})) onMarket({detail:result});
-  return () => { document.removeEventListener('accepted-snapshot', onSnapshot); document.removeEventListener('crypto-levels-preview', onMarket); };
+  return () => { document.removeEventListener('accepted-snapshot', onSnapshot); document.removeEventListener('crypto-levels-preview', onMarket); document.removeEventListener('crypto-levels-invalidated', onMarketInvalidated); };
 }
 const root = document.querySelector('#crypto-plan');
 if (root) cryptoPlanUI(root);

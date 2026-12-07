@@ -327,3 +327,32 @@ test('stale or unknown-observation quotes suspend reached-stage prompts while le
     vi.useRealTimers();
   }
 });
+
+test('quote at exact 5m00s stays ready in UI until 1ms past five minutes', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(Date.parse(nowIso));
+  let cleanup: (() => void) | undefined;
+  try {
+    const current = makeContext({ observedAt: '2026-10-23T11:55:00Z' });
+    const reader = { read: async (coin: string) => coin === 'BTC-EUR' ? current : { snapshot: current.snapshot, state: { version: '0', plan: null }, fees: null } };
+    const request = vi.fn(async (_url: string, init: RequestInit) => Response.json(await previewStageReview(JSON.parse(String(init.body)), reader, new Date(Date.now()).toISOString())));
+    const root = setupDom();
+    cleanup = cryptoStageUI(root, request);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(root.textContent).toContain('plan1:1');
+    expect(root.textContent).not.toContain('Current review expired');
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(root.textContent).toContain('Current review expired. Review again for current quotes and fee evidence.');
+    expect(root.textContent).not.toContain('plan1:1');
+
+    (root.querySelector('button') as HTMLButtonElement).click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain('A reference quote with a verified observation time within five minutes is required.');
+    expect(root.textContent).not.toContain('plan1:1');
+  } finally {
+    cleanup?.();
+    vi.useRealTimers();
+  }
+});

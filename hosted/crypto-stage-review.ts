@@ -76,7 +76,7 @@ export function reviewReachedStages(snapshot: any, state: any, fees: any, now: s
   const quote = model.observed_prices[plan.symbol];
   if (!timestamp(now) || !quote || !decimal(quote.price_eur) || !new D(quote.price_eur).gt(0) || new D(quote.price_eur).gt('1e18')
       || quote.currency !== 'EUR' || quote.adjustment_basis !== 'unadjusted' || !timestamp(quote.observed_at)
-      || !quote.provider || Date.parse(quote.observed_at) > Date.parse(now) || Date.parse(now) - Date.parse(quote.observed_at) >= 300000)
+      || !quote.provider || Date.parse(quote.observed_at) > Date.parse(now) || Date.parse(now) - Date.parse(quote.observed_at) > 300000)
     return { ...result, state: 'stale', reason: 'current_reference_quote_unavailable_or_expired' };
   result.state = 'ready'; result.reason = null; result.quote = quote;
   result.quote_eligible_until = new Date(Date.parse(quote.observed_at) + 300000).toISOString();

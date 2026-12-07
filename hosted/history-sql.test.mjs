@@ -76,6 +76,81 @@ test('history reads pin one generation and period while source and return audits
     await assert.rejects(reader.read({ generation_id: 'bad-prefunding', period: 'ALL' }), /invalid_history/);
   } finally { await db.close(); }
 });
+test('split-sequence estimated_return strips nested daily in summaries and returns split daily audit rows across detail pages', async () => {
+  const db = new PGlite();
+  try {
+    await db.exec(await source('schema'));
+    const model = await modelFixture();
+    const points = Array.from({ length: 10 }, (_, index) => ({
+      cutoff: `2026-01-${String(index + 1).padStart(2, '0')}T00:00:00Z`,
+      equity_eur: index < 2 ? '1100' : index < 5 ? '0' : '600',
+      diagnostics: [],
+      observed_prices: { FUND: { price_eur: '100', observed_at: `2026-01-${String(index + 1).padStart(2, '0')}T00:00:00Z`, retrieved_at: '2026-01-11T00:00:00Z', provider: 'invented daily source', currency: 'EUR', adjustment_basis: 'unadjusted' } },
+    }));
+    const seq1Daily = [
+      { start: '2026-01-01T00:00:00Z', cutoff: '2026-01-02T00:00:00Z', net_gain_eur: '100', external_flows_eur: '0', weighted_external_flows_eur: '0', denominator_eur: '1000', fraction: '0.1', flows: [] },
+      { start: '2026-01-02T00:00:00Z', cutoff: '2026-01-03T00:00:00Z', net_gain_eur: '110', external_flows_eur: '-1210', weighted_external_flows_eur: '0', denominator_eur: '1100', fraction: '0.1', flows: [{ transaction_id: 'wd-1', at: '2026-01-03T00:00:00Z', amount_eur: '-1210', remaining_interval_weight: '0' }] },
+    ];
+    const seq2Daily = [
+      { start: '2026-01-06T00:00:00Z', cutoff: '2026-01-07T00:00:00Z', net_gain_eur: '50', external_flows_eur: '500', weighted_external_flows_eur: '250', denominator_eur: '250', fraction: '0.2', flows: [{ transaction_id: 'dep-1', at: '2026-01-06T12:00:00Z', amount_eur: '500', remaining_interval_weight: '0.5' }] },
+      { start: '2026-01-07T00:00:00Z', cutoff: '2026-01-08T00:00:00Z', net_gain_eur: '55', external_flows_eur: '0', weighted_external_flows_eur: '0', denominator_eur: '550', fraction: '0.1', flows: [] },
+      { start: '2026-01-08T00:00:00Z', cutoff: '2026-01-09T00:00:00Z', net_gain_eur: '0', external_flows_eur: '0', weighted_external_flows_eur: '0', denominator_eur: '605', fraction: '0', flows: [] },
+      { start: '2026-01-09T00:00:00Z', cutoff: '2026-01-10T00:00:00Z', net_gain_eur: '0', external_flows_eur: '0', weighted_external_flows_eur: '0', denominator_eur: '605', fraction: '0', flows: [] },
+    ];
+    const period = {
+      state: 'ready', start: points[0].cutoff, end: points.at(-1).cutoff, requested_start: points[0].cutoff, shorter_coverage: false, diagnostics: [], points,
+      attribution: { retained_gain_change_eur: '0', realized_gain_change_eur: '0', net_income_eur: '315', portfolio_costs_eur: '0', net_external_flows_eur: '-710', net_gain_eur: '315' },
+      assets: [],
+      estimated_return: {
+        state: 'unavailable', method: 'geometrically_linked_daily_modified_dietz', start: points[0].cutoff, cutoff: points.at(-1).cutoff,
+        percent: null, diagnostics: ['nonpositive_daily_dietz_denominator', 'full_withdrawal_refunding_split'], daily: [],
+        supported_sequences: [
+          { start: '2026-01-01T00:00:00Z', cutoff: '2026-01-03T00:00:00Z', percent: '21', daily: seq1Daily },
+          { start: '2026-01-06T00:00:00Z', cutoff: '2026-01-10T00:00:00Z', percent: '32', daily: seq2Daily },
+        ],
+      },
+    };
+    model.portfolio_history = {
+      schema_version: 'observed-history-v1', ledger_version: model.ledger_version, settings_version: 'split-settings', cutoff: points.at(-1).cutoff,
+      periods: Object.fromEntries(['ALL', 'YTD', '1Y', '3M', '1M', '1W'].map(name => [name, period])),
+    };
+    await db.query("INSERT INTO hosted_snapshot_generations(generation_id,data_classification,read_model) VALUES('split-history','synthetic',$1::jsonb)", [JSON.stringify(model)]);
+    const reader = historyStore(async (sql, params) => (await db.query(sql, params)).rows);
+
+    const summary = await reader.read({ generation_id: 'split-history', period: 'ALL' });
+    assert.equal(summary.period.estimated_return.state, 'unavailable');
+    assert.equal(summary.period.estimated_return.percent, null);
+    assert.equal('daily' in summary.period.estimated_return, false);
+    assert.equal(summary.period.estimated_return.supported_sequences.length, 2);
+    assert.equal('daily' in summary.period.estimated_return.supported_sequences[0], false);
+    assert.equal('daily' in summary.period.estimated_return.supported_sequences[1], false);
+    assert.deepEqual(summary.period.estimated_return.supported_sequences, [
+      { start: '2026-01-01T00:00:00Z', cutoff: '2026-01-03T00:00:00Z', percent: '21' },
+      { start: '2026-01-06T00:00:00Z', cutoff: '2026-01-10T00:00:00Z', percent: '32' },
+    ]);
+
+    const page0 = await reader.read({ generation_id: 'split-history', period: 'ALL', offset: '0' });
+    assert.deepEqual(page0.daily.map(row => row.cutoff), ['2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z', '2026-01-07T00:00:00Z']);
+    assert.equal(page0.daily[1].denominator_eur, '1100');
+    assert.equal(page0.daily[2].denominator_eur, '250');
+    assert.deepEqual(page0.daily[2].flows, [{ transaction_id: 'dep-1', at: '2026-01-06T12:00:00Z', amount_eur: '500', remaining_interval_weight: '0.5' }]);
+
+    const page1 = await reader.read({ generation_id: 'split-history', period: 'ALL', offset: page0.next_offset });
+    assert.deepEqual(page1.daily.map(row => row.cutoff), ['2026-01-08T00:00:00Z', '2026-01-09T00:00:00Z', '2026-01-10T00:00:00Z']);
+    assert.equal(page1.daily[0].denominator_eur, '550');
+
+    period.estimated_return.state = 'ready';
+    period.estimated_return.percent = '10';
+    await db.query("INSERT INTO hosted_snapshot_generations(generation_id,data_classification,read_model) VALUES('split-with-ready','synthetic',$1::jsonb)", [JSON.stringify(model)]);
+    await assert.rejects(reader.read({ generation_id: 'split-with-ready', period: 'ALL' }), /invalid_history/);
+
+    period.estimated_return.state = 'unavailable';
+    period.estimated_return.percent = null;
+    period.estimated_return.supported_sequences[1].start = '2026-01-02T00:00:00Z';
+    await db.query("INSERT INTO hosted_snapshot_generations(generation_id,data_classification,read_model) VALUES('split-overlap','synthetic',$1::jsonb)", [JSON.stringify(model)]);
+    await assert.rejects(reader.read({ generation_id: 'split-overlap', period: 'ALL' }), /invalid_history/);
+  } finally { await db.close(); }
+});
 test('a lean current refresh preserves server-owned history and rejects replacement history', async () => {
   const db = new PGlite();
   try {

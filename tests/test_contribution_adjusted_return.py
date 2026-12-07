@@ -191,3 +191,29 @@ def test_large_early_intraday_withdrawal_causing_nonpositive_denominator_withhol
     assert estimate['percent'] is None
     assert estimate['diagnostics'] == ['nonpositive_daily_dietz_denominator']
     assert 'supported_sequences' not in estimate
+
+
+def test_full_withdrawal_followed_by_zero_capital_tail_without_refunding_omits_split_diagnostic():
+    result = cash_history(
+        [
+            '01-01-2026,12:00,,,Dividend,EUR,100,',
+            '02-01-2026,12:00,,,Dividend,EUR,110,',
+            '03-01-2026,00:00,,,Withdrawal,EUR,-1210,',
+        ],
+        baseline='1000',
+        now='2026-01-05T12:00:00Z',
+    )
+    period = result['periods']['ALL']
+    assert period['state'] == 'ready'
+    assert period['attribution']['net_gain_eur'] == '210'
+    estimate = period['estimated_return']
+    assert estimate['state'] == 'unavailable'
+    assert estimate['percent'] is None
+    assert 'nonpositive_daily_dietz_denominator' in estimate['diagnostics']
+    assert 'full_withdrawal_refunding_split' not in estimate['diagnostics']
+    sequences = estimate['supported_sequences']
+    assert len(sequences) == 1
+    assert sequences[0]['start'] == '2026-01-01T00:00:00Z'
+    assert sequences[0]['cutoff'] == '2026-01-03T00:00:00Z'
+    assert Decimal(sequences[0]['percent']) == Decimal('21')
+    assert [Decimal(day['fraction']) for day in sequences[0]['daily']] == [Decimal('0.1'), Decimal('0.1')]

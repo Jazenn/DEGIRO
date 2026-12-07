@@ -41,7 +41,7 @@ def flow_observations(transactions, settings, start, end):
     return flows
 
 
-def _link_factor(daily):
+def _linked_return_percent(daily):
     factor = Decimal(1)
     for entry in daily:
         factor *= 1 + Decimal(entry['fraction'])
@@ -130,9 +130,11 @@ def estimated_return(points, transactions, settings):
             return {**result, 'diagnostics': ['nonpositive_daily_dietz_denominator']}
         if saw_zero_gap:
             supported = [{'start': seq[0]['start'], 'cutoff': seq[-1]['cutoff'],
-                          'percent': str(_link_factor(seq)), 'daily': seq} for seq in sequences]
-            return {**result, 'supported_sequences': supported,
-                    'diagnostics': ['nonpositive_daily_dietz_denominator', 'full_withdrawal_refunding_split']}
+                          'percent': str(_linked_return_percent(seq)), 'daily': seq} for seq in sequences]
+            diagnostics = ['nonpositive_daily_dietz_denominator']
+            if len(sequences) >= 2:
+                diagnostics.append('full_withdrawal_refunding_split')
+            return {**result, 'supported_sequences': supported, 'diagnostics': diagnostics}
         daily = sequences[0]
-        result.update(state='ready', percent=str(_link_factor(daily)), daily=daily, diagnostics=[])
+        result.update(state='ready', percent=str(_linked_return_percent(daily)), daily=daily, diagnostics=[])
         return result

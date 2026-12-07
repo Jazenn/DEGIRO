@@ -173,12 +173,12 @@ Additional local/pre-cutover checks for Spec #40 tickets #50, #56, #57 and #60 p
 
 Combined pre-cutover verification passed cleanly in this checkout:
 
-- `python -m pytest`: 226 passed, 2 skipped (228 collected; the 2 existing environment-dependent skips in `test_backend_ingestion.py` and `test_end_to_end_audit.py`).
+- `python -m pytest`: 229 passed in the full local checkout (0 skipped, 0 failed).
 - Legacy frontend `vitest run` (`src/`): 19 files, 156 passed.
-- Hosted `vitest run --config hosted/vitest.config.ts`: 28 files, 137 passed.
-- Hosted SQL regressions (`node --test hosted/sql-regression.mjs hosted/crypto-execution-sql.test.mjs hosted/crypto-replacement-sql.test.mjs` + `vitest run --config hosted/vitest-sql.config.ts`): 9 node SQL tests + 3 vitest SQL tests passed (12 total).
+- Hosted `vitest run --config hosted/vitest.config.ts`: 28 files, 139 passed.
+- Hosted SQL regressions (`node --test hosted/sql-regression.mjs hosted/crypto-execution-sql.test.mjs hosted/crypto-replacement-sql.test.mjs` + `vitest run --config hosted/vitest-sql.config.ts`): 9 node SQL tests + 4 vitest SQL tests passed (13 total).
 - Legacy frontend build (`tsc && vite build`): passed.
-- Hosted typecheck and Worker dry-run build (`tsc -p hosted/tsconfig.json` + `wrangler@4.152.0 deploy --dry-run`): passed (14 asset files, 471.30 KiB).
+- Hosted typecheck and Worker dry-run build (`tsc -p hosted/tsconfig.json` + `wrangler@4.152.0 deploy --dry-run`): passed (14 asset files, 472.67 KiB).
 
 **#60 and #40 remain open** pending owner-authorized live production gates: private matched-cutoff source reconciliation, live database export/restore and rollback rehearsal on production data, measured cold/warm authenticated load, provider request, coherent refresh and mobile-network latency, actual free-tier account usage/coverage verification, and owner-authorized cutover/retirement of legacy paths.
 
