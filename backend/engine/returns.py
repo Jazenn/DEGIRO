@@ -41,6 +41,25 @@ def flow_observations(transactions, settings, start, end):
     return flows
 
 
+def _link_factor(daily):
+    factor = Decimal(1)
+    for entry in daily:
+        factor *= 1 + Decimal(entry['fraction'])
+    return (factor - 1) * 100
+
+
+def _is_zero_capital_interval(first, last, interval, gain, end):
+    return (
+        Decimal(first['equity_eur']) == 0
+        and gain == 0
+        and all(Decimal(pos['quantity']) == 0 for pos in first['ledger']['positions'])
+        and all(Decimal(pos['quantity']) == 0 for pos in last['ledger']['positions'])
+        and Decimal(last['ledger']['net_income_eur']) == Decimal(first['ledger']['net_income_eur'])
+        and Decimal(last['ledger']['portfolio_costs_eur']) == Decimal(first['ledger']['portfolio_costs_eur'])
+        and all(amount >= 0 and (amount == 0 or at == end) for at, amount, _ in interval)
+    )
+
+
 def estimated_return(points, transactions, settings):
     result = {'method': 'geometrically_linked_daily_modified_dietz', 'state': 'unavailable',
               'start': points[0]['cutoff'] if points else None,
@@ -55,11 +74,12 @@ def estimated_return(points, transactions, settings):
         return {**result, 'diagnostics': [str(error)]}
     with localcontext() as context:
         context.prec = 40
-        factor = Decimal(1)
         baseline = settings.get('opening_baseline', {})
         prefunding = (baseline.get('verified') is True and bool(baseline.get('evidence'))
                       and Decimal(baseline.get('equity_eur', '0')) == 0
                       and pd.Timestamp(baseline['at']) == pd.Timestamp(points[0]['cutoff']))
+        sequences, current = [], []
+        saw_funded, saw_zero_gap = False, False
         for first, last in zip(points, points[1:]):
             start, end = pd.Timestamp(first['cutoff']), pd.Timestamp(last['cutoff'])
             if end - start != pd.Timedelta(days=1):
@@ -81,27 +101,38 @@ def estimated_return(points, transactions, settings):
             denominator = Decimal(first['equity_eur']) + weighted
             gain = Decimal(last['equity_eur']) - Decimal(first['equity_eur']) - total
             if denominator <= 0:
-                # Establish an explicit first-funded opening only from a proven
-                # zero-capital prefix. Never skip an invested or post-withdrawal day.
-                if (prefunding and Decimal(first['equity_eur']) == 0 and gain == 0
-                        and not first['ledger']['positions'] and not last['ledger']['positions']
-                        and Decimal(last['ledger']['net_income_eur']) == 0
-                        and Decimal(last['ledger']['portfolio_costs_eur']) == 0
-                        and all(amount >= 0 and (amount == 0 or at == end) for at, amount, _ in interval)):
-                    result['excluded_prefunding_intervals'].append(last['cutoff'])
-                    continue
+                # Establish an explicit first-funded opening from a verified zero-capital
+                # prefix, or split separate funded sequences around a post-withdrawal zero-capital gap.
+                if _is_zero_capital_interval(first, last, interval, gain, end):
+                    if prefunding and not saw_funded:
+                        result['excluded_prefunding_intervals'].append(last['cutoff'])
+                        continue
+                    if saw_funded:
+                        saw_zero_gap = True
+                        if current:
+                            sequences.append(current)
+                            current = []
+                        continue
                 return {**result, 'diagnostics': ['nonpositive_daily_dietz_denominator']}
-            if result['excluded_prefunding_intervals'] and not result['daily']:
+            if result['excluded_prefunding_intervals'] and not saw_funded:
                 result.update(start=first['cutoff'], opening_coverage='first_funded_baseline')
             prefunding = False
+            saw_funded = True
             daily = gain / denominator
             if daily < -1:
                 return {**result, 'diagnostics': ['daily_loss_exceeds_capital']}
-            result['daily'].append({'start': first['cutoff'], 'cutoff': last['cutoff'], 'net_gain_eur': str(gain),
+            current.append({'start': first['cutoff'], 'cutoff': last['cutoff'], 'net_gain_eur': str(gain),
                 'external_flows_eur': str(total), 'weighted_external_flows_eur': str(weighted),
                 'denominator_eur': str(denominator), 'fraction': str(daily), 'flows': weights})
-            factor *= 1 + daily
-        if not result['daily']:
+        if current:
+            sequences.append(current)
+        if not sequences:
             return {**result, 'diagnostics': ['nonpositive_daily_dietz_denominator']}
-        result.update(state='ready', percent=str((factor - 1) * 100), diagnostics=[])
+        if saw_zero_gap:
+            supported = [{'start': seq[0]['start'], 'cutoff': seq[-1]['cutoff'],
+                          'percent': str(_link_factor(seq)), 'daily': seq} for seq in sequences]
+            return {**result, 'supported_sequences': supported,
+                    'diagnostics': ['nonpositive_daily_dietz_denominator', 'full_withdrawal_refunding_split']}
+        daily = sequences[0]
+        result.update(state='ready', percent=str(_link_factor(daily)), daily=daily, diagnostics=[])
         return result

@@ -108,3 +108,86 @@ def test_verified_zero_prefunding_prefix_establishes_explicit_supported_percenta
     assert estimate['opening_coverage'] == 'first_funded_baseline'
     assert estimate['requested_start'] == '2026-01-01T00:00:00Z'
     assert estimate['excluded_prefunding_intervals'] == ['2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z']
+
+
+def test_full_withdrawal_and_refunding_exposes_separate_supported_sequences_without_linking():
+    result = cash_history(
+        [
+            '01-01-2026,12:00,,,Dividend,EUR,100,',
+            '02-01-2026,12:00,,,Dividend,EUR,110,',
+            '03-01-2026,00:00,,,Withdrawal,EUR,-1210,',
+            '05-01-2026,00:00,,,Deposit,EUR,500,',
+            '05-01-2026,12:00,,,Dividend,EUR,100,',
+            '06-01-2026,12:00,,,Dividend,EUR,60,',
+        ],
+        baseline='1000',
+        now='2026-01-07T12:00:00Z',
+    )
+    period = result['periods']['ALL']
+    assert period['state'] == 'ready'
+    assert period['attribution']['net_gain_eur'] == '370'
+    estimate = period['estimated_return']
+    assert estimate['state'] == 'unavailable'
+    assert estimate['percent'] is None
+    assert 'nonpositive_daily_dietz_denominator' in estimate['diagnostics']
+    assert 'full_withdrawal_refunding_split' in estimate['diagnostics']
+    sequences = estimate['supported_sequences']
+    assert len(sequences) == 2
+    assert sequences[0]['start'] == '2026-01-01T00:00:00Z'
+    assert sequences[0]['cutoff'] == '2026-01-03T00:00:00Z'
+    assert Decimal(sequences[0]['percent']) == Decimal('21')
+    assert [Decimal(day['fraction']) for day in sequences[0]['daily']] == [Decimal('0.1'), Decimal('0.1')]
+    assert sequences[1]['start'] == '2026-01-05T00:00:00Z'
+    assert sequences[1]['cutoff'] == '2026-01-07T00:00:00Z'
+    assert Decimal(sequences[1]['percent']) == Decimal('32')
+    assert [Decimal(day['fraction']) for day in sequences[1]['daily']] == [Decimal('0.2'), Decimal('0.1')]
+
+
+def test_missing_intermediate_daily_valuation_withholds_estimate_without_bridging():
+    from backend.engine.calculation import ObservedPrice
+    frame = parse_account_csv(
+        'Date,Time,Product,ISIN,Description,Amount,,Order Id\n'
+        '01-01-2026,09:00,,,Deposit,EUR,1000,\n'
+        '01-01-2026,10:00,Fund,A,Buy 1 @ 1000 EUR,EUR,-1000,b1\n'
+    )
+    settings = {
+        'cost_history': {'verified': True, 'evidence': 'synthetic complete'},
+        'source_timezone': {'name': 'UTC', 'verified': True, 'evidence': 'synthetic'},
+        'opening_baseline': {'verified': True, 'evidence': 'synthetic zero', 'at': '2026-01-01T00:00:00Z', 'cash_eur': '0', 'equity_eur': '0'},
+        'asset_evidence': {'A': {'verified': True, 'evidence': 'synthetic', 'symbol': 'ETF', 'kind': 'ETF'}},
+    }
+    daily = {
+        '2026-01-02T00:00:00Z': {'ETF': ObservedPrice('1100', '2026-01-01T16:30:00Z', 'synthetic exchange close')},
+        '2026-01-04T00:00:00Z': {'ETF': ObservedPrice('1210', '2026-01-03T16:30:00Z', 'synthetic exchange close')},
+    }
+    coverage = {'ETF': {'corporate_actions_reconciled': True, 'official_close_verified': True, 'evidence': 'synthetic'}}
+    result = calculate_history(
+        frame, settings=settings, daily_prices=daily, asset_coverage=coverage,
+        ledger_version='synthetic', settings_version='synthetic', now='2026-01-04T12:00:00Z',
+    )
+    period = result['periods']['ALL']
+    assert period['state'] == 'unavailable'
+    assert 'missing_observed_price:ETF' in period['diagnostics']
+    estimate = period['estimated_return']
+    assert estimate['state'] == 'unavailable'
+    assert estimate['percent'] is None
+    assert estimate['diagnostics'] == ['missing_daily_valuation_or_flow_coverage']
+    assert 'supported_sequences' not in estimate
+
+
+def test_large_early_intraday_withdrawal_causing_nonpositive_denominator_withholds_without_splitting():
+    result = cash_history(
+        [
+            '01-01-2026,12:00,,,Dividend,EUR,100,',
+            '02-01-2026,01:00,,,Dividend,EUR,500,',
+            '02-01-2026,06:00,,,Withdrawal,EUR,-1500,',
+            '03-01-2026,12:00,,,Dividend,EUR,10,',
+        ],
+        baseline='1000',
+        now='2026-01-04T12:00:00Z',
+    )
+    estimate = result['periods']['ALL']['estimated_return']
+    assert estimate['state'] == 'unavailable'
+    assert estimate['percent'] is None
+    assert estimate['diagnostics'] == ['nonpositive_daily_dietz_denominator']
+    assert 'supported_sequences' not in estimate
