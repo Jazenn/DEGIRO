@@ -4,6 +4,14 @@ const object = (value: unknown): value is RecordValue => !!value && typeof value
 const decimal = (value: unknown) => typeof value === 'string' && /^-?\d+(?:\.\d+)?(?:E[+-]?\d+)?$/i.test(value);
 const midnight = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T00:00:00Z$/.test(value) && Number.isFinite(Date.parse(value));
 const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === 'string');
+const validSequences = (value: unknown, period: RecordValue) => Array.isArray(value)
+  && value.every((seq, index, sequences) => object(seq) && midnight(seq.start) && midnight(seq.cutoff)
+    && Date.parse(seq.start) >= Date.parse(String(period.start))
+    && Date.parse(seq.cutoff) <= Date.parse(String(period.end))
+    && Date.parse(seq.start) < Date.parse(seq.cutoff)
+    && decimal(seq.percent)
+    && Array.isArray(seq.daily) && seq.daily.length > 0 && seq.daily.every(object)
+    && (index === 0 || Date.parse(String((sequences[index - 1] as RecordValue).cutoff)) <= Date.parse(seq.start)));
 export function validHistory(history: unknown, model: RecordValue): boolean {
   if (history === undefined) return true;
   if (!object(history) || history.schema_version !== 'observed-history-v1'
@@ -28,6 +36,7 @@ export function validHistory(history: unknown, model: RecordValue): boolean {
           && estimate.excluded_prefunding_intervals.at(-1) === estimate.start)) return false;
       if (estimate.state === 'ready' ? !decimal(estimate.percent) : estimate.percent !== null) return false;
       if (period.state !== 'ready' && estimate.state === 'ready') return false;
+      if (estimate.supported_sequences !== undefined && (estimate.state !== 'unavailable' || estimate.percent !== null || !validSequences(estimate.supported_sequences, period))) return false;
     }
     if (period.state === 'unavailable') return period.attribution === undefined;
     if (!object(period.attribution) || !['retained_gain_change_eur', 'realized_gain_change_eur', 'net_income_eur', 'portfolio_costs_eur', 'net_external_flows_eur', 'net_gain_eur'].every(key => decimal(period.attribution && (period.attribution as RecordValue)[key]))

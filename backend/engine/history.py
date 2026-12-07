@@ -127,8 +127,11 @@ def calculate_history(transactions, *, settings, daily_prices, asset_coverage,
         elif not period['diagnostics']:
             period['diagnostics'].append('two_observed_endpoints_required')
         period['estimated_return'] = estimated_return(selected, transactions, settings)
-        if period['state'] != 'ready' and period['estimated_return']['state'] == 'ready':
-            period['estimated_return'].update(state='unavailable', percent=None, diagnostics=['unreconciled_period_accounting'])
+        if period['state'] != 'ready':
+            had_sequences = 'supported_sequences' in period['estimated_return']
+            period['estimated_return'].pop('supported_sequences', None)
+            if period['estimated_return']['state'] == 'ready' or had_sequences:
+                period['estimated_return'].update(state='unavailable', percent=None, diagnostics=['unreconciled_period_accounting'])
         result['periods'][name] = period
     # Ledgers are calculation-only: all six periods and linked returns above
     # consume them before the shared points become the persisted display model.

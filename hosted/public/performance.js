@@ -38,6 +38,7 @@ export function renderPerformance(target, snapshot, request = fetch) {
   const status = element('p', 'Open Performance or load finalized history. Current values are already available.'); status.setAttribute('role', 'status');
   const loadButton = element('button', 'Load finalized history'); loadButton.type = 'button';
   target.replaceChildren(element('h2', 'What changed over time?'), element('p', 'Finalized daily history is separate from current intraday holdings.'));
+  if (snapshot?.read_model?.cutoff) target.append(element('p', `Current intraday EUR cutoff: ${snapshot.read_model.cutoff}.`));
   assumption(target, snapshot.read_model.source_timezone);
   target.append(loadButton, controls, status, result);
   const buttons = [], state = { serial: 0, disposed: false, active: new Set(), response: result.historyResponse ?? null, period: result.dataset.period ?? 'ALL' };
@@ -98,7 +99,17 @@ export function renderPerformance(target, snapshot, request = fetch) {
         next.append(element('p', `Estimated cash-flow-adjusted return: ${estimate.percent}%`));
         if (estimate.opening_coverage === 'first_funded_baseline') next.append(element('p', `Percentage opening: ${estimate.start} | first-funded baseline. Verified zero-capital prefunding intervals are excluded from the percentage; EUR results and chart retain their displayed endpoints.`));
         next.append(element('p', `Finalized percentage cutoff: ${estimate.cutoff}. Geometrically linked daily Modified Dietz estimate, without annualization. Current intraday EUR figures have their own cutoff.`));
-      } else next.append(element('p', `Estimated cash-flow-adjusted return unavailable. ${(estimate?.diagnostics ?? ['Verified daily return inputs have not been supplied.']).join('; ')}`));
+      } else {
+        next.append(element('p', `Estimated cash-flow-adjusted return unavailable. ${(estimate?.diagnostics ?? ['Verified daily return inputs have not been supplied.']).join('; ')}`));
+        const finalizedCutoff = estimate?.cutoff ?? period?.end;
+        if (finalizedCutoff) next.append(element('p', `Finalized percentage cutoff: ${finalizedCutoff}. Current intraday EUR figures have their own cutoff.`));
+        if (Array.isArray(estimate?.supported_sequences) && estimate.supported_sequences.length) {
+          next.append(element('p', 'Linking across a full withdrawal/refunding zero-capital boundary is undefined, so separate supported funded sequences are shown without linking them:'));
+          const list = document.createElement('ul');
+          for (const sequence of estimate.supported_sequences) list.append(element('li', `${sequence.start} to ${sequence.cutoff}: ${sequence.percent}%`));
+          next.append(list);
+        }
+      }
       if (period.state !== 'ready') next.append(element('p', `Period results unavailable. ${(period.diagnostics ?? ['No observed interval supplied.']).join('; ')}`));
       else {
         next.append(element('p', `Net investment gain ${money(period.attribution.net_gain_eur)}. External flows ${money(period.attribution.net_external_flows_eur)}.`));
