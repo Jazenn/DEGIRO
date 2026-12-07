@@ -1,3 +1,4 @@
+import Decimal from 'decimal.js';
 import { expect, test } from 'vitest';
 import { prepareCryptoPlan, type PlanTerms, type PlanRequest } from './crypto-plan';
 import { now, snapshot, terms, request } from './crypto-plan-test-support';
@@ -25,4 +26,41 @@ test('canonical small scientific-notation holdings retain verified execution pre
     {...request,core_quantity:'0.000000002',proportions:['50','25','25']},now,{});
   expect(plan.stages.map(stage=>stage.quantity)).toEqual(['0.000000004','0.000000002','0.000000002']);
   expect(plan.rounding_residual_quantity).toBe('0');
+});
+
+test('decimal proportions totaling 100 preserve original tactical quantity and never consume retained core', () => {
+  const coarse = prepareCryptoPlan(snapshot, terms, { ...request, proportions: ['33.33', '33.33', '33.34'] }, now, {});
+  expect(coarse.stages.map(stage => stage.quantity)).toEqual(['0.2', '0.2', '0.2']);
+  expect(coarse.rounding_residual_quantity).toBe('0.21');
+  expect(coarse.core_quantity).toBe('0.2');
+  const coarseTotal = coarse.stages.reduce((sum, stage) => sum.plus(stage.quantity), new Decimal(0));
+  expect(coarseTotal.plus(coarse.rounding_residual_quantity).toFixed()).toBe(coarse.original_tactical_quantity);
+  expect(coarseTotal.lte(coarse.original_tactical_quantity)).toBe(true);
+  expect(new Decimal(coarse.core_quantity).plus(coarse.original_tactical_quantity).toFixed()).toBe(coarse.held_quantity_at_acceptance);
+
+  const fine = prepareCryptoPlan(snapshot, { ...terms, quantity_step: '0.0001', minimum_quantity: '0.0001' },
+    { ...request, proportions: ['33.33', '33.33', '33.34'] }, now, {});
+  expect(fine.stages.map(stage => stage.quantity)).toEqual(['0.2699', '0.2699', '0.27']);
+  expect(fine.rounding_residual_quantity).toBe('0.0002');
+  const fineTotal = fine.stages.reduce((sum, stage) => sum.plus(stage.quantity), new Decimal(0));
+  expect(fineTotal.plus(fine.rounding_residual_quantity).toFixed()).toBe('0.81');
+  expect(fineTotal.lte(fine.original_tactical_quantity)).toBe(true);
+  expect(fine.core_quantity).toBe('0.2');
+});
+
+test('negative, zero, and mismatched proportions plus core-consuming quantities are rejected', () => {
+  for (const proportions of [
+    ['0', '50', '50'],
+    ['50', '0', '50'],
+    ['100', '0', '0'],
+    ['-10', '60', '50'],
+    ['50', '-10', '60'],
+    ['33.33', '33.33', '33.33'],
+    ['33.34', '33.34', '33.34'],
+  ]) {
+    expect(() => prepareCryptoPlan(snapshot, terms, { ...request, proportions }, now, {})).toThrow('invalid_crypto_plan');
+  }
+  for (const core_quantity of ['1.01', '1.5']) {
+    expect(() => prepareCryptoPlan(snapshot, terms, { ...request, core_quantity }, now, {})).toThrow('positive_tactical_quantity_required');
+  }
 });

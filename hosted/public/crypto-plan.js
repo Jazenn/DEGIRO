@@ -1,4 +1,25 @@
 const node = (tag, content) => { const value = document.createElement(tag); value.textContent = content; return value; };
+function parseScaledDecimal(raw) {
+  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))$/.exec(String(raw).trim());
+  if (!match) return null;
+  const frac = match[3] ?? match[4] ?? '';
+  const digits = ((match[2] ?? '0') + frac).replace(/^0+/, '') || '0';
+  return { value: digits === '0' ? 0n : (match[1] === '-' ? -1n : 1n) * BigInt(digits), scale: frac.length };
+}
+function formatScaledDifference(suggestedRaw, acceptedRaw) {
+  const suggested = parseScaledDecimal(suggestedRaw);
+  const accepted = parseScaledDecimal(acceptedRaw);
+  if (!suggested || !accepted) return null;
+  const scale = Math.max(suggested.scale, accepted.scale);
+  const diff = suggested.value * (10n ** BigInt(scale - suggested.scale))
+    - accepted.value * (10n ** BigInt(scale - accepted.scale));
+  if (diff === 0n) return { differs: false, label: 'matches accepted' };
+  const absText = (diff < 0n ? -diff : diff).toString();
+  const padded = scale === 0 ? absText : absText.padStart(scale + 1, '0');
+  const intPart = scale === 0 ? padded : padded.slice(0, padded.length - scale);
+  const fracPart = scale === 0 ? '' : padded.slice(padded.length - scale).replace(/0+$/, '');
+  return { differs: true, label: `${diff > 0n ? '+' : '-'}EUR ${fracPart ? `${intPart}.${fracPart}` : intPart}` };
+}
 const messages = {
   invalid_crypto_plan: 'Choose a positive retained core, three positive proportions totaling 100%, and three increasing positive levels',
   reviewed_sale_quantity_terms_required: 'Verified sale permissions and quantity rules are missing or expired',
@@ -56,9 +77,20 @@ export function cryptoPlanUI(root, request = fetch, clock = () => Date.now()) {
       const position = snapshot?.read_model?.ledger?.positions?.find(row => row.broker_asset_id === state.terms?.asset_id);
       holdings.textContent = position ? `Current recorded holding: ${position.quantity} ${coin} units (broker Asset ${position.broker_asset_id}).` : 'Current verified holding is unavailable in the displayed Snapshot.';
       if (!state.plan) { comparison.textContent = 'No personal core or stage allocation has been selected automatically.'; return; }
-      comparison.textContent = state.market && state.market.state !== 'paused' && Date.parse(state.market.valid_until) > clock()
-        ? state.plan.stages.map((stage, index) => `Stage ${index+1}: accepted EUR ${stage.level_eur}; latest suggested EUR ${state.market.sale[index]?.price_eur ?? 'unavailable'}.`).join(' ') + ' Accepted levels and quantities stay fixed.'
-        : 'Latest suggestions unavailable. Accepted levels and quantities stay fixed.';
+      if (!state.market || state.market.state === 'paused' || !(Date.parse(state.market.valid_until) > clock())) {
+        comparison.textContent = 'Latest suggestions unavailable. Accepted levels and quantities stay fixed.';
+        return;
+      }
+      let hasDifference = false;
+      const summary = state.plan.stages.map((stage, index) => {
+        const suggested = state.market.sale?.[index]?.price_eur;
+        const diff = suggested == null ? null : formatScaledDifference(suggested, stage.level_eur);
+        if (diff?.differs) hasDifference = true;
+        return `Stage ${index + 1}: accepted EUR ${stage.level_eur}; latest suggested EUR ${suggested ?? 'unavailable'} (${diff ? diff.label : 'unavailable'}).`;
+      }).join(' ');
+      comparison.textContent = `${summary} ${hasDifference
+        ? 'Differences from accepted levels flagged for review. Accepted levels and quantities stay fixed unless you explicitly review a replacement.'
+        : 'Accepted levels and quantities stay fixed.'}`;
     }
     function showPlan() {
       accepted.replaceChildren();

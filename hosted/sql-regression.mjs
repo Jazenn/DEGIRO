@@ -101,10 +101,35 @@ test('PostgreSQL crypto plan acceptance retains history, retries safely and isol
       INSERT INTO hosted_crypto_market_history VALUES('BTC-EUR','market1','{}',now(),'[]')`);
     const request = { coin:'BTC-EUR',operation_id:'synthetic-op-1',generation_id:'synthetic',expected_version:'0',core_quantity:'0.2',
       proportions:['50','30','20'],levels_eur:['100','200','300'],terms_revision:'sale1',market_version:'market1' };
-    const plan = { plan_id:'plan-synthetic-op-1',plan_version:'1',coin:'BTC-EUR',asset_id:'synthetic-btc',ledger_version:'synthetic-ledger',
-      financial_settings_version:'synthetic-financial',held_quantity_at_acceptance:'1',core_quantity:'0.2',original_tactical_quantity:'0.8',rounding_residual_quantity:'0',
-      accepted_at:now,source_market:{valid_until:end},stages:['0.4','0.24','0.16'].map((quantity,i)=>({stage_id:`plan-synthetic-op-1:${i+1}`,state:'unfinished',quantity,proportion_pct:request.proportions[i],level_eur:request.levels_eur[i]})) };
-    const accept = async value => (await query('SELECT hosted_accept_crypto_plan($1::jsonb,$2::jsonb) AS result',[JSON.stringify(value),JSON.stringify(plan)]))[0].result;
+    const planFor = (req, quantities = ['0.4', '0.24', '0.16'], overrides = {}) => ({
+      plan_id: `plan-${req.operation_id}`, plan_version: '1', coin: 'BTC-EUR', asset_id: 'synthetic-btc',
+      ledger_version: 'synthetic-ledger', financial_settings_version: 'synthetic-financial',
+      held_quantity_at_acceptance: '1', core_quantity: req.core_quantity,
+      original_tactical_quantity: '0.8', rounding_residual_quantity: '0',
+      accepted_at: now, source_market: { valid_until: end },
+      stages: quantities.map((quantity, i) => ({
+        stage_id: `plan-${req.operation_id}:${i + 1}`, state: 'unfinished', quantity,
+        proportion_pct: req.proportions[i], level_eur: req.levels_eur[i],
+      })),
+      ...overrides,
+    });
+    const plan = planFor(request);
+    const accept = async (value, proposed = plan) => (await query('SELECT hosted_accept_crypto_plan($1::jsonb,$2::jsonb) AS result',[JSON.stringify(value),JSON.stringify(proposed)]))[0].result;
+    // Database invariant enforcement rejects invalid levels, proportions, and core-consuming quantities before any plan is saved.
+    const equalLevels = { ...request, operation_id: 'invalid-equal-levels', levels_eur: ['200', '200', '300'] };
+    await assert.rejects(accept(equalLevels, planFor(equalLevels)), /Invalid protected stage quantities/);
+    const descendingLevels = { ...request, operation_id: 'invalid-desc-levels', levels_eur: ['200', '100', '300'] };
+    await assert.rejects(accept(descendingLevels, planFor(descendingLevels)), /Invalid protected stage quantities/);
+    const badProportions = { ...request, operation_id: 'invalid-proportions-sum', proportions: ['50', '30', '19'] };
+    await assert.rejects(accept(badProportions, planFor(badProportions, ['0.4', '0.24', '0.15'], { rounding_residual_quantity: '0.01' })), /Invalid protected stage quantities/);
+    const zeroProportion = { ...request, operation_id: 'invalid-zero-proportion', proportions: ['0', '50', '50'] };
+    await assert.rejects(accept(zeroProportion, planFor(zeroProportion, ['0', '0.4', '0.4'])), /Invalid protected stage quantities/);
+    const stagesExceedTactical = { ...request, operation_id: 'invalid-stages-exceed-tactical' };
+    await assert.rejects(accept(stagesExceedTactical, planFor(stagesExceedTactical, ['0.4', '0.24', '0.2'], { rounding_residual_quantity: '-0.04' })), /Invalid protected stage quantities/);
+    const tacticalBorrowsCore = { ...request, operation_id: 'invalid-tactical-borrows-core' };
+    await assert.rejects(accept(tacticalBorrowsCore, planFor(tacticalBorrowsCore, ['0.45', '0.27', '0.18'], { original_tactical_quantity: '0.9' })), /Invalid protected stage quantities/);
+    const zeroTacticalCore = { ...request, operation_id: 'invalid-core-all-holding', core_quantity: '1' };
+    await assert.rejects(accept(zeroTacticalCore, planFor(zeroTacticalCore, ['0', '0', '0'], { original_tactical_quantity: '0' })), /Invalid protected stage quantities/);
     const first = await accept(request); assert.equal(first.state,'accepted'); assert.equal(first.plan.core_quantity,'0.2');
     assert.deepEqual(await accept(request),first);
     assert.equal((await accept({...request,core_quantity:'0.3'})).reason,'operation_id_reused');
