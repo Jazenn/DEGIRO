@@ -37,7 +37,7 @@ export function cryptoStageUI(root, request = fetch, clock = () => Date.now()) {
       const value = await response.json();
       if (disposed || epoch !== state.epoch) return;
       if (!response.ok) throw Error('Stage review unavailable.');
-      if (value.state !== 'ready') { state.status.textContent = reasons[value.reason] ?? 'Current stage review is unavailable. Accepted plans remain saved.'; return; }
+      if (value.state !== 'ready') { state.status.textContent = reasons[value.reason] ?? (value.state === 'stale' ? reasons.current_reference_quote_unavailable_or_expired : 'Current stage review is unavailable. Accepted plans remain saved.'); return; }
       const until = Math.min(Date.parse(value.quote_eligible_until), Date.parse(value.review_eligible_until ?? value.quote_eligible_until)), remaining = until - clock();
       if (!Number.isFinite(until) || remaining <= 0 || remaining > 300000 || !Array.isArray(value.stages)) {
         state.status.textContent = 'Current review expired. Review again for current quotes and fee evidence.'; return;
@@ -52,10 +52,14 @@ export function cryptoStageUI(root, request = fetch, clock = () => Date.now()) {
           article.append(text('p', 'Profit unverified. ' + (reasons[stage.diagnostic] ?? 'The cost and fee bounds do not establish a positive net gain.')));
           if (stage.estimated_gain_eur != null) article.append(text('p', `Center estimate EUR ${stage.estimated_gain_eur}; uncertainty range EUR ${stage.gain_lower_eur} to ${stage.gain_upper_eur}.`));
         }
+        if (stage.fee_eur != null || stage.spread_allowance_eur != null) {
+          article.append(text('p', `Estimated sale fee EUR ${stage.fee_eur ?? 'unavailable'}; spread allowance EUR ${stage.spread_allowance_eur ?? 'unavailable'}.`));
+        }
         if (stage.net_proceeds_lower_eur != null) article.append(text('p', `Estimated net proceeds EUR ${stage.net_proceeds_lower_eur} to ${stage.net_proceeds_upper_eur}; FIFO cost EUR ${stage.canonical_cost_lower_eur} to ${stage.canonical_cost_upper_eur}.`));
         if (stage.fee_evidence) article.append(text('p', `Sale fees ${stage.fee_status}: ${stage.fee_evidence}. Spread allowance: ${stage.spread_evidence}.`));
         state.output.append(article);
       }
+      if (value.proceeds_destination) state.output.append(text('p', value.proceeds_destination));
       state.status.textContent = value.stages.length ? 'Reference estimates only. Execute manually and report actual sales for reconciliation.' : 'No currently reached unfinished stages.';
       state.timer = setTimeout(() => clear(state, 'Current review expired. Review again for current quotes and fee evidence.'), remaining);
     } catch {

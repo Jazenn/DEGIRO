@@ -172,3 +172,121 @@ test('market publisher retains matching raw data, version and prepared summary o
     assert.deepEqual((await db.query('SELECT version,prepared_summary FROM hosted_crypto_market_history')).rows[0], { version: 'partial-v3', prepared_summary: null });
   } finally { await db.close(); }
 });
+
+test('PostgreSQL stage review MVCC statement joins plan, snapshot, sale rules, costs and execution progress with SELECT-only worker privileges', async () => {
+  const db = new PGlite();
+  try {
+    for (const name of ['schema', 'targets-schema', 'contribution-schema', 'crypto-market-schema', 'crypto-plan-schema', 'crypto-execution-schema', 'crypto-stage-schema']) {
+      await db.exec(await source(name));
+    }
+    await db.exec(await source('crypto-stage-schema'));
+    const query = async (sql, params = []) => (await db.query(sql, params)).rows;
+    const now = new Date().toISOString(), end = '2099-01-01T00:00:00Z';
+    const model = {
+      calculation_version: 'decimal-accounting-v1',
+      ledger_version: 'synthetic-ledger',
+      settings_version: 'synthetic-financial',
+      ledger: {
+        schema_version: 'ledger-v1',
+        positions: [{
+          broker_asset_id: 'synthetic-btc',
+          symbol: 'BTC-EUR',
+          asset_kind: 'Cryptocurrency',
+          cost_coverage: 'verified_complete',
+          quantity: '1',
+        }],
+        disposals: [],
+      },
+    };
+    await query("INSERT INTO hosted_snapshot_generations VALUES('synthetic-stage-gen',now(),'synthetic',$1::jsonb)", [JSON.stringify(model)]);
+    await db.exec(`INSERT INTO hosted_snapshot_pointer VALUES(true,'synthetic-stage-gen');
+      INSERT INTO hosted_execution_terms VALUES('synthetic-btc','quantity1',0.01,0.01,0,0,0,0,'known','all_purchase_charges','EUR','SYNTHETIC ONLY','2000-01-01','2099-01-01');
+      INSERT INTO hosted_crypto_sale_permissions VALUES('BTC-EUR','synthetic-btc','BTC-EUR','sale1','quantity1',true,'SYNTHETIC ONLY','2000-01-01','2099-01-01');
+      INSERT INTO hosted_crypto_market_history VALUES('BTC-EUR','market1','{}',now(),'[]')`);
+
+    const request = {
+      coin: 'BTC-EUR', operation_id: 'synthetic-stage-op-1', generation_id: 'synthetic-stage-gen',
+      expected_version: '0', core_quantity: '0.2', proportions: ['50', '30', '20'],
+      levels_eur: ['100000', '115000', '125000'], terms_revision: 'sale1', market_version: 'market1',
+    };
+    const proposed = {
+      plan_id: 'plan-synthetic-stage-op-1', plan_version: '1', coin: 'BTC-EUR', asset_id: 'synthetic-btc',
+      ledger_version: 'synthetic-ledger', financial_settings_version: 'synthetic-financial',
+      held_quantity_at_acceptance: '1', core_quantity: '0.2', original_tactical_quantity: '0.8',
+      rounding_residual_quantity: '0', accepted_at: now, source_market: { valid_until: end },
+      stages: [
+        { stage_id: 'plan-synthetic-stage-op-1:1', state: 'unfinished', quantity: '0.4', proportion_pct: '50', level_eur: '100000' },
+        { stage_id: 'plan-synthetic-stage-op-1:2', state: 'unfinished', quantity: '0.24', proportion_pct: '30', level_eur: '115000' },
+        { stage_id: 'plan-synthetic-stage-op-1:3', state: 'unfinished', quantity: '0.16', proportion_pct: '20', level_eur: '125000' },
+      ],
+    };
+    const accepted = (await query('SELECT hosted_accept_crypto_plan($1::jsonb,$2::jsonb) AS result', [JSON.stringify(request), JSON.stringify(proposed)]))[0].result;
+    assert.equal(accepted.state, 'accepted');
+
+    const reportReq = {
+      action: 'report', coin: 'BTC-EUR', operation_id: 'stage-report-op-1', expected_version: '0',
+      generation_id: 'synthetic-stage-gen', plan_id: 'plan-synthetic-stage-op-1',
+      stage_id: 'plan-synthetic-stage-op-1:1', quantity: '0.1',
+    };
+    const reported = (await query('SELECT hosted_record_crypto_execution($1::jsonb) AS result', [JSON.stringify(reportReq)]))[0].result;
+    assert.equal(reported.state, 'reported');
+
+    await assert.rejects(db.exec("INSERT INTO hosted_crypto_sale_costs VALUES('BTC-EUR','bad1','sale1',5,0.1,1,0.05,'known',false,'e','s','2026-01-01','2099-01-01')"), /check constraint/);
+    await assert.rejects(db.exec("INSERT INTO hosted_crypto_sale_costs VALUES('BTC-EUR','bad2','sale1',5,0.1,1,0.05,'known',true,'e','s','2099-01-01','2026-01-01')"), /check constraint/);
+    await assert.rejects(db.exec("INSERT INTO hosted_crypto_sale_costs VALUES('ETH-EUR','bad3','sale1',5,0.1,1,0.05,'known',true,'e','s','2026-01-01','2099-01-01')"), /foreign key constraint/);
+    await db.exec("INSERT INTO hosted_crypto_sale_costs VALUES('BTC-EUR','fee1','sale1',5,0.1,1,0.05,'known',true,'synthetic fee evidence','synthetic spread evidence','2026-01-01T00:00:00Z','2099-01-01T00:00:00Z')");
+
+    const storeSource = await readFile(new URL('./crypto-stage-store.ts', import.meta.url), 'utf8');
+    const statement = storeSource.match(/sql\.query\(`([\s\S]*?)`, \[coin\]\)/);
+    assert.ok(statement, 'stage review MVCC statement must be exercised');
+    const stageQuery = statement[1];
+
+    const btcRow = (await query(stageQuery, ['BTC-EUR']))[0];
+    assert.equal(btcRow.plan_version, '1');
+    assert.equal(btcRow.generation_id, 'synthetic-stage-gen');
+    assert.equal(btcRow.plan.plan_id, 'plan-synthetic-stage-op-1');
+    assert.equal(btcRow.fees.asset_id, 'synthetic-btc');
+    assert.equal(btcRow.fees.revision, 'fee1');
+    assert.equal(btcRow.fees.permission_revision, 'sale1');
+    assert.equal(btcRow.fees.quantity_terms_revision, 'quantity1');
+    assert.equal(btcRow.fees.fixed_fee_eur, '5');
+    assert.equal(btcRow.fees.fee_rate_pct, '0.1');
+    assert.equal(btcRow.fees.minimum_fee_eur, '1');
+    assert.equal(btcRow.fees.spread_allowance_pct, '0.05');
+    assert.equal(btcRow.fees.fee_status, 'known');
+    assert.equal(btcRow.fees.all_costs_reviewed, true);
+    assert.equal(btcRow.fees.evidence, 'synthetic fee evidence');
+    assert.equal(btcRow.fees.spread_evidence, 'synthetic spread evidence');
+    for (const key of ['valid_from', 'valid_until', 'permission_valid_from', 'permission_valid_until', 'quantity_valid_from', 'quantity_valid_until']) {
+      assert.match(btcRow.fees[key], /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z$/);
+    }
+    assert.equal(btcRow.progress.pending_quantity, '0.1');
+    assert.equal(btcRow.progress.stages['plan-synthetic-stage-op-1:1'].pending_quantity, '0.1');
+
+    const ethRow = (await query(stageQuery, ['ETH-EUR']))[0];
+    assert.equal(ethRow.plan_version, '0');
+    assert.equal(ethRow.plan, null);
+    assert.equal(ethRow.fees.revision, null);
+    assert.equal(ethRow.progress.pending_quantity, '0');
+
+    await db.exec("UPDATE hosted_crypto_sale_permissions SET revision='sale2' WHERE coin='BTC-EUR'");
+    assert.equal((await query(stageQuery, ['BTC-EUR']))[0].fees.revision, null);
+    await db.exec("UPDATE hosted_crypto_sale_permissions SET revision='sale1' WHERE coin='BTC-EUR'");
+
+    await db.exec(`CREATE ROLE synthetic_stage_worker;
+      GRANT SELECT ON hosted_crypto_plan_state, hosted_crypto_plan_history, hosted_snapshot_pointer, hosted_snapshot_generations, hosted_crypto_sale_permissions, hosted_execution_terms, hosted_crypto_sale_costs TO synthetic_stage_worker;
+      GRANT EXECUTE ON FUNCTION hosted_read_crypto_executions(text) TO synthetic_stage_worker;
+      SET ROLE synthetic_stage_worker`);
+    const workerRow = (await query(stageQuery, ['BTC-EUR']))[0];
+    assert.equal(workerRow.fees.revision, 'fee1');
+    assert.equal(workerRow.progress.pending_quantity, '0.1');
+    await assert.rejects(db.exec("INSERT INTO hosted_crypto_sale_costs VALUES('ETH-EUR','fee2','sale1',0,0,0,0,'known',true,'e','s','2026-01-01','2099-01-01')"), /permission denied/);
+    await assert.rejects(db.exec('UPDATE hosted_crypto_sale_costs SET fixed_fee_eur=0'), /permission denied/);
+    await assert.rejects(db.exec('DELETE FROM hosted_crypto_sale_costs'), /permission denied/);
+
+    await db.exec('RESET ROLE; CREATE ROLE synthetic_stage_outsider; SET ROLE synthetic_stage_outsider');
+    await assert.rejects(db.exec('SELECT * FROM hosted_crypto_sale_costs'), /permission denied/);
+    await assert.rejects(db.exec("SELECT hosted_read_crypto_executions('BTC-EUR')"), /permission denied/);
+    await db.exec('RESET ROLE');
+  } finally { await db.close(); }
+});

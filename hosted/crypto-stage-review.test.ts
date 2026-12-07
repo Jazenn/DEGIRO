@@ -73,3 +73,85 @@ test('consumer interval includes the actual Python40-digit repeating-ratio dispo
   curve.breakpoints.splice(1,0,{quantity:'1E-40',cost_eur:'0'});
   expect(projectedCostInterval(curve,model,position,'1','2')).toBeNull();
 });
+
+test('quote freshness enforces exact five-minute boundary and rejects unknown or future observation times', () => {
+  const fresh = context();
+  fresh.snapshot.read_model.observed_prices['BTC-EUR'].observed_at = '2026-10-23T11:55:01Z';
+  const eligible = reviewReachedStages(fresh.snapshot, fresh.state, fresh.fees, now);
+  expect(eligible.state).toBe('ready');
+  expect(eligible.quote_eligible_until).toBe('2026-10-23T12:00:01.000Z');
+  expect(eligible.stages).toHaveLength(1);
+
+  for (const [label, observedAt] of [
+    ['5m00s', '2026-10-23T11:55:00Z'],
+    ['5m01s', '2026-10-23T11:54:59Z'],
+    ['missing', undefined],
+    ['null', null],
+    ['unknown', 'unknown'],
+    ['future', '2026-10-23T12:00:01Z'],
+  ] as const) {
+    const value = context();
+    const quote = value.snapshot.read_model.observed_prices['BTC-EUR'] as Record<string, unknown>;
+    if (observedAt === undefined) delete quote.observed_at;
+    else quote.observed_at = observedAt;
+    quote.retrieved_at = '2026-10-23T11:59:59Z';
+    const result = reviewReachedStages(value.snapshot, value.state, value.fees, now);
+    expect(result.state, label).toBe('stale');
+    expect(result.reason, label).toBe('current_reference_quote_unavailable_or_expired');
+    expect(result.stages, label).toEqual([]);
+  }
+});
+
+test('core labels do not create alternate accounting lots across multi-lot FIFO consumption and tactical limits suspend suggestions', () => {
+  const value = context('520');
+  const position = value.snapshot.read_model.ledger.positions[0];
+  position.quantity = '1';
+  position.retained_cost_eur = '520';
+  // Lot 1: 0.4 units @ EUR400/unit (EUR160); Lot 2: 0.6 units @ EUR600/unit (EUR360).
+  const curve = value.snapshot.read_model.disposal_cost_projections.btc;
+  curve.quantity_limit = '1';
+  curve.breakpoints = [
+    { quantity: '0', cost_eur: '0' },
+    { quantity: '0.4', cost_eur: '160' },
+    { quantity: '1', cost_eur: '520' },
+  ];
+  value.snapshot.read_model.observed_prices['BTC-EUR'].price_eur = '550';
+  value.fees.fixed_fee_eur = '0';
+  value.state.plan.core_quantity = '0.2';
+  value.state.plan.stages = [
+    { stage_id: 's1', quantity: '0.3', level_eur: '500', state: 'unfinished' },
+    { stage_id: 's2', quantity: '0.3', level_eur: '540', state: 'unfinished' },
+    { stage_id: 's3', quantity: '0.2', level_eur: '580', state: 'unfinished' },
+  ];
+
+  const result = reviewReachedStages(value.snapshot, value.state, value.fees, now);
+  expect(result.state).toBe('ready');
+  expect(result.available_tactical_quantity).toBe('0.8');
+  expect(result.stages.map((row: any) => row.stage_id)).toEqual(['s1', 's2']);
+  // Stage 1 consumes [0, 0.3] strictly from Lot 1 (0.3 * 400 = 120).
+  expect(result.stages[0].canonical_cost_estimate_eur).toBe('120');
+  expect(result.stages[0].estimated_gain_eur).toBe('45.00');
+  // Stage 2 consumes [0.3, 0.6]: remaining 0.1 of Lot 1 (40) + 0.2 of Lot 2 (120) = 160.
+  expect(result.stages[1].canonical_cost_estimate_eur).toBe('160');
+  expect(result.stages[1].estimated_gain_eur).toBe('5.00');
+
+  value.state.plan.core_quantity = '0.5';
+  const coreLimited = reviewReachedStages(value.snapshot, value.state, value.fees, now);
+  expect(coreLimited.state).toBe('review');
+  expect(coreLimited.reason).toBe('core_protection_or_pending_quantity_limit');
+  expect(coreLimited.stages).toEqual([]);
+
+  value.state.plan.core_quantity = '0.3';
+  const pendingLimited = reviewReachedStages(value.snapshot, value.state, value.fees, now, {
+    matched_quantity: '0',
+    pending_quantity: '0.2',
+    stages: {
+      s1: { matched_quantity: '0', pending_quantity: '0' },
+      s2: { matched_quantity: '0', pending_quantity: '0' },
+      s3: { matched_quantity: '0', pending_quantity: '0.2' },
+    },
+  });
+  expect(pendingLimited.state).toBe('review');
+  expect(pendingLimited.reason).toBe('core_protection_or_pending_quantity_limit');
+  expect(pendingLimited.stages).toEqual([]);
+});
